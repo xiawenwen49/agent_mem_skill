@@ -1,0 +1,34 @@
+# 本地配置与密钥，保留可共享的配置模板
+.env
+.env.*
+!.env.example
+.aws/
+
+# Python 虚拟环境、字节码和开发工具缓存
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# 评测结果、对话轨迹、LLM 请求响应、记忆快照和运行日志
+results/
+outputs/
+logs/
+*.log
+
+# 本地工具和 Docker 镜像缓存，仅保留下载脚本依赖的源码和清单
+/.tools/*
+!/.tools/docker-prep/
+/.tools/docker-prep/*
+!/.tools/docker-prep/fetch.py
+!/.tools/docker-prep/assemble.py
+!/.tools/docker-prep/amd64.json
