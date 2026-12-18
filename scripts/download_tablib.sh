@@ -4,7 +4,7 @@
 
 # 命令失败、变量未定义或管道中任一步失败时退出，避免导入未通过校验的镜像。
 set -euo pipefail
-cd "$(dirname "$0")/.tools/docker-prep"
+cd "$(dirname "$0")/../.tools/docker-prep"
 
 # 不继承当前终端的代理设置。监控模式只读本地文件，不联网、不占下载锁。
 direct=(env -i PATH=/usr/bin:/bin HOME="$PWD" NO_PROXY='*' no_proxy='*')
@@ -12,7 +12,7 @@ monitor=("${direct[@]}" ../../.venv/bin/python ../../tablib_progress.py)
 case "${1:-}" in
     --watch|--status) exec "${monitor[@]}" "$1" ;;
     "") ;;
-    *) echo "用法: bash download_tablib.sh [--watch|--status]" >&2; exit 2 ;;
+    *) echo "用法: bash scripts/download_tablib.sh [--watch|--status]" >&2; exit 2 ;;
 esac
 
 # 文件描述符 9 持有独占锁，避免重复下载。
@@ -22,6 +22,7 @@ flock -n 9 || { echo '已有下载脚本在运行，可用 --watch 查看进度�
 # 后台监控不继承锁。完成、失败或中断时只结束本脚本启动的监控进程。
 "${monitor[@]}" --watch 9>&- &
 monitor_pid=$!
+# 停止后台进度监控并恢复终端输出。
 stop_monitor() {
     kill "$monitor_pid" 2>/dev/null || true
     wait "$monitor_pid" 2>/dev/null || true

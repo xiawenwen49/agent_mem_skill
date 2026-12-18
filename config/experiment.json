@@ -1,0 +1,8 @@
+{
+  "schedule": "default",
+  "instance_indices": [0,1,2,3,4,5,6,7,8],
+  "temperature": 0,
+  "solver_max_attempts": 3,
+  "memory_input_tokens": 32768,
+  "memory_steps": {"read": 8, "write": 12, "reflect": 6}
+}

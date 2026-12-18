@@ -32,3 +32,5 @@ logs/
 !/.tools/docker-prep/fetch.py
 !/.tools/docker-prep/assemble.py
 !/.tools/docker-prep/amd64.json
+
+/output/
