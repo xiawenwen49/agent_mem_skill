@@ -38,6 +38,7 @@ def record_metrics(logs, episode, fork, errors, metrics_path):
         )
         for phase in PHASES
     }
+    retries = retry_tokens = 0
     path = logs.root / "llm_requests" / f"{logs.issue}.jsonl"
     if path.exists():
         with path.open() as stream:
@@ -62,6 +63,10 @@ def record_metrics(logs, episode, fork, errors, metrics_path):
                     if isinstance(response, dict)
                     else None
                 )
+                # 修正轮次是反思的子集，HTTP 兼容重试仅累加实际费用。
+                if call.get("validation_retry"):
+                    retries += int(call["attempt"] == 1)
+                    retry_tokens += tokens or 0
                 stats["tokens"] += tokens or 0
                 stats["missing_usage"] += int(tokens is None)
     changes = episode["changes"]
@@ -79,6 +84,10 @@ def record_metrics(logs, episode, fork, errors, metrics_path):
         memory_read_tokens=usage["read"]["tokens"],
         memory_write_tokens=usage["write"]["tokens"],
         reflection_tokens=usage["reflect"]["tokens"],
+        validation_retry_tokens=retry_tokens,
+        reflection_steps=usage["reflect"]["model_turns"],
+        validation_retries=retries,
+        **episode.get("reflection", {}),
         memory_file_count=changes["file_count"],
         memory_size_bytes=changes["size_bytes"],
         memory_files_created=len(changes["created"]),
@@ -125,7 +134,7 @@ def aggregate(rows):
 
 
 def costs(rows):
-    """汇总四类调用的实测开销。"""
+    """汇总各类调用的实测开销。"""
     return {
         phase: {
             key: sum(row["usage"][phase][key] for row in rows)
@@ -135,12 +144,100 @@ def costs(rows):
     }
 
 
-def report(root, shared, fixed, evolution):
+def execution_status(root, sessions, interrupted=None):
+    """即使运行中断，也按已落盘的解题记录统计进度与未恢复错误。"""
+    errors = []
+    completed = 0
+    for session in sessions:
+        for row in session.rows:
+            completed += int(not row["fork_write_only"])
+            errors.extend(dict(branch=session.mode, **error) for error in row["errors"])
+            if row.get("system_error") or row.get("eval_status") == "system_error":
+                errors.append(
+                    dict(
+                        branch=session.mode,
+                        issue=row["instance_id"],
+                        phase="solver",
+                        error="system_error",
+                    )
+                )
+    execution = dict(
+        planned_instances=16, completed_instances=completed, failed_stages=len(errors)
+    )
+    # 只记录异常类型，避免响应正文或密钥进入轻量结果目录。
+    if interrupted:
+        errors.append(dict(phase="experiment", error=type(interrupted).__name__))
+    (root / "errors.json").write_text(json.dumps(errors, indent=2) + "\n")
+    summary = dict(status="incomplete", execution=execution)
+    (root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    return summary
+
+
+def reflection_report(root, rows, pairs):
+    """把当前反思与下一题的观测差值对齐，末次反思保留空值。"""
+    records = []
+    for i, row in enumerate(rows):
+        # 首行来自预热第二题的分叉写入，恰好对应第一个配对实例。
+        downstream = pairs[i] if i < len(pairs) else {}
+        records.append(
+            dict(
+                instance_id=row["instance_id"],
+                skill_before=row["read_version"],
+                skill_after=row["write_version"],
+                **{
+                    key: row[key]
+                    for key in (
+                        "decision",
+                        "reflection_steps",
+                        "validation_errors",
+                        "validation_retries",
+                        "read_skill_chars",
+                        "write_skill_chars",
+                        "reflection_tokens",
+                        "validation_retry_tokens",
+                    )
+                },
+                downstream_instance=downstream.get("instance_id"),
+                downstream_reward_delta=downstream.get("delta_reward"),
+            )
+        )
+    with (root / "reflection_summary.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(records[0]))
+        writer.writeheader()
+        writer.writerows(records)
+    failed = sum(r["decision"] == "fallback" for r in rows)
+    return dict(
+        total=len(rows),
+        updated=sum(r["decision"] == "update" for r in rows),
+        kept=sum(r["decision"] == "keep" for r in rows),
+        failed=failed,
+        retry_triggered=sum(r["validation_retries"] > 0 for r in rows),
+        retry_succeeded=sum(
+            r["validation_retries"] > 0 and r["decision"] != "fallback" for r in rows
+        ),
+        success_rate=(len(rows) - failed) / len(rows),
+    )
+
+
+def report(root, shared, fixed, evolution, *, reuse_from=None):
     """只比较相同实例，并单列含共享预热的成绩。"""
+    progress = execution_status(root, [shared, fixed, evolution])
+    # 不完整或错位的配对不能产生可比较的实验分数。
+    if (
+        len(shared.rows) != 2
+        or len(fixed.rows) != 8
+        or len(evolution.rows) != 8
+        or progress["execution"]["completed_instances"] != 16
+        or any(
+            a["instance_id"] != b["instance_id"]
+            for a, b in zip(fixed.rows, evolution.rows)
+        )
+    ):
+        return execution_status(
+            root, [shared, fixed, evolution], ValueError("Unpaired results")
+        )
     pairs = []
     for a, b in zip(fixed.rows[1:], evolution.rows[1:], strict=True):
-        if a["instance_id"] != b["instance_id"]:
-            raise ValueError("Unpaired results")
         row = {"instance_id": a["instance_id"]}
         for key in ("reward", "steps", "success"):
             row.update(
@@ -169,6 +266,7 @@ def report(root, shared, fixed, evolution):
                         "memory_write_tokens",
                         "injected_memory_tokens",
                         "reflection_tokens",
+                        "validation_retry_tokens",
                     )
                 }
             )
@@ -179,15 +277,15 @@ def report(root, shared, fixed, evolution):
         writer.writeheader()
         writer.writerows(pairs)
     rows = shared.rows + fixed.rows + evolution.rows
-    invalid = any(
-        r["errors"] or r.get("system_error") or r.get("eval_status") == "system_error"
-        for r in rows
-    )
     deltas = [r["delta_reward"] for r in pairs]
     updates = len(evolution.skills.versions) - 1
     tested = len({r["read_version"] for r in evolution.rows[1:]} - {"v0"})
     summary = dict(
-        status="incomplete" if invalid else "complete",
+        status="completed_with_errors"
+        if progress["execution"]["failed_stages"]
+        else "complete",
+        execution=progress["execution"],
+        reflection=reflection_report(root, evolution.rows, pairs),
         paired_count=len(pairs),
         paired_reward_delta=mean(deltas),
         wins=sum(x > 0 for x in deltas),
@@ -199,6 +297,13 @@ def report(root, shared, fixed, evolution):
         actual_usage=costs(rows),
         total_tokens=sum(p["tokens"] for p in costs(rows).values()),
     )
+    # 完整对照包含历史基线，只有本次运行产生的用量计入新增开销。
+    summary["reuse_from"] = reuse_from
+    summary["new_usage"] = (
+        costs(evolution.rows) if reuse_from else summary["actual_usage"]
+    )
+    summary["new_tokens"] = sum(p["tokens"] for p in summary["new_usage"].values())
+    summary["reused_tokens"] = summary["total_tokens"] - summary["new_tokens"]
     for branch in (fixed, evolution):
         summary[branch.mode] = dict(
             paired=aggregate(branch.rows),

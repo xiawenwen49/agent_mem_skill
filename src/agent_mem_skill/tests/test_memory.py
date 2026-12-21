@@ -246,13 +246,7 @@ def test_conflicting_proposal():
     with pytest.raises(ValueError, match="termination instructions"):
         Proposal(
             decision="update",
-            analysis=dict(
-                write_quality="",
-                read_quality="",
-                memory_utilization="",
-                missed_opportunities="",
-            ),
-            evidence=[],
+            analysis="test",
             change_reason="change",
             expected_improvement="test",
             updated_read_skill="Always finish with a summary - never end on a tool call.",

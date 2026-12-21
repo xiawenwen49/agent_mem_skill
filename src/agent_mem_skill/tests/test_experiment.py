@@ -15,7 +15,7 @@ from src.tasks.codebase_adaptation.evaluator import EvalResult
 SUBMIT = "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
 
 
-@pytest.mark.parametrize("invalid", [False, True])
+@pytest.mark.parametrize("invalid", [False, "recover", "fail"])
 def test_paired(tmp_path, monkeypatch, invalid):
     """覆盖完整 16 次解题、版本隔离和非法反思降级。"""
     calls = []
@@ -71,25 +71,20 @@ def test_paired(tmp_path, monkeypatch, invalid):
                 v = len(reflections)
                 result = dict(
                     decision="update",
-                    analysis=dict(
-                        read_quality="weak",
-                        write_quality="ok",
-                        memory_utilization="unused",
-                        missed_opportunities="test",
-                    ),
-                    evidence=[
-                        dict(
-                            path=name,
-                            trajectory_steps=[1],
-                            effect="unused",
-                            reason="immediate submit",
-                        )
-                    ],
-                    updated_read_skill="x" * 3001 if invalid else f"read strategy {v}",
+                    analysis=f"Unused {name} at step 1",
+                    updated_read_skill="x" * 4001 if invalid else f"read strategy {v}",
                     updated_write_skill=f"write strategy {v}",
                     change_reason="improve reuse",
                     expected_improvement="less search",
                 )
+                if len(history) >= 6:
+                    # 修正轮次保留两题上下文、工具结果和完整错误反馈。
+                    assert functions == {"finish"}
+                    assert data == reflections[-1]
+                    assert history[-1]["observation"]["errors"][0]["excess"] == 1
+                    assert "Validation retry" in messages[-1]["content"]
+                    if invalid == "recover":
+                        result["updated_read_skill"] = f"read strategy {v}"
                 result = dict(tool="finish", args=result)
             elif prompt.startswith("Memory phase: write"):
                 if not history:
@@ -200,6 +195,8 @@ def test_paired(tmp_path, monkeypatch, invalid):
     assert {str(f.relative_to(results)) for f in results.rglob("*") if f.is_file()} == {
         "summary.json",
         "comparison.csv",
+        "errors.json",
+        "reflection_summary.csv",
         "shared/metrics.jsonl",
         "fixed/metrics.jsonl",
         "evolution/metrics.jsonl",
@@ -210,12 +207,36 @@ def test_paired(tmp_path, monkeypatch, invalid):
         and len(writes) == 17
         and len(reflections) == 8
     )
-    assert summary["status"] == ("incomplete" if invalid else "complete")
+    failed = invalid == "fail"
+    assert summary["status"] == ("completed_with_errors" if failed else "complete")
+    assert summary["execution"] == dict(
+        planned_instances=16, completed_instances=16, failed_stages=8 if failed else 0
+    )
+    assert len(json.loads((results / "errors.json").read_text())) == (
+        8 if failed else 0
+    )
+    assert summary["reflection"]["retry_succeeded"] == (
+        8 if invalid == "recover" else 0
+    )
+    assert summary["reflection"]["success_rate"] == (0 if failed else 1)
+    with (results / "reflection_summary.csv").open() as stream:
+        details = list(csv.DictReader(stream))
+    assert len(details) == 8 and details[0]["downstream_reward_delta"] == "-1.0"
+    assert details[-1]["downstream_instance"] == ""
+    assert details[0]["validation_retries"] == (
+        "2" if failed else "1" if invalid else "0"
+    )
+    assert details[0]["validation_errors"] == (
+        "7" if failed else "5" if invalid else "0"
+    )
+    assert details[0]["validation_retry_tokens"] == (
+        "20" if failed else "10" if invalid else "0"
+    )
     assert summary["total_tokens"] == 10 * len(calls)
     assert summary["losses"] == 1 and summary["ties"] == 6
     assert summary["paired_reward_delta"] == pytest.approx(-1 / 7)
-    assert summary["skill_updates"] == (0 if invalid else 8)
-    assert summary["downstream_versions"] == (0 if invalid else 7)
+    assert summary["skill_updates"] == (0 if failed else 8)
+    assert summary["downstream_versions"] == (0 if failed else 7)
     assert summary["fixed"]["with_warmup"]["count"] == 9
     assert summary["evolution"]["paired"]["count"] == 7
     prev = reflections[0]["previous"]
@@ -277,9 +298,11 @@ def test_paired(tmp_path, monkeypatch, invalid):
             assert metrics[-1]["memory_write_tokens"] == 20
         if name == "evolution":
             assert len(list((folder / "trajectories/reflection").glob("*.json"))) == 8
-            assert metrics[-1]["reflection_tokens"] == (60 if invalid else 20)
+            assert metrics[-1]["reflection_tokens"] == (
+                80 if failed else 70 if invalid else 20
+            )
             assert len(list((folder / "skill_library").glob("v*/read.md"))) == (
-                1 if invalid else 9
+                1 if failed else 9
             )
         assert len(list((folder / "trajectories/solver").glob("*.json"))) == n
         for row in trace["instance_outcomes"]:
@@ -292,3 +315,69 @@ def test_paired(tmp_path, monkeypatch, invalid):
     assert all(
         auth["api_key"] not in f.read_text() for f in tmp_path.rglob("*") if f.is_file()
     )
+
+    assert (
+        summary["new_tokens"] == summary["total_tokens"]
+        and summary["reused_tokens"] == 0
+    )
+    if invalid == "recover":
+        return
+    # 模拟旧版实验缺少分叉文件和校验重试字段，旧进化组失败不影响复用。
+    if invalid == "fail":
+        (root / "shared/fork.json").unlink()
+        for branch in ("shared", "fixed"):
+            path = results / branch / "metrics.jsonl"
+            old_rows = [json.loads(line) for line in path.read_text().splitlines()]
+            for row in old_rows:
+                for key in (
+                    "validation_retry_tokens",
+                    "validation_retries",
+                    "reflection_steps",
+                ):
+                    del row[key]
+            path.write_text("".join(json.dumps(row) + "\n" for row in old_rows))
+    else:
+        # 新检查点允许旧进化轨迹不在本机。
+        shutil.rmtree(root / "evolution")
+    original = {
+        p: p.read_bytes()
+        for folder in (root, results)
+        for p in folder.rglob("*")
+        if p.is_file()
+    }
+    monkeypatch.setenv("RUN_ID", "reuse_test")
+    initial = reflections[0]
+    reflections.clear()
+    calls.clear()
+    invalid = False
+    resumed = experiment(auth, settings, tmp_path, reuse_from=root.name)
+    assert resumed["status"] == "complete"
+    assert resumed["reuse_from"] == root.name
+    assert len(solves) == 23 and len(reads) == 23 and len(writes) == 25
+    assert len(reflections) == 8 and reflections[0] == initial
+    assert resumed["new_tokens"] == len(calls) * 10
+    assert resumed["reused_tokens"] == sum(
+        v["tokens"] for v in summary["fixed"]["usage_including_warmup"].values()
+    )
+    assert resumed["total_tokens"] == resumed["new_tokens"] + resumed["reused_tokens"]
+    target = tmp_path / "output/reuse_test"
+    assert (target / "shared/fork.json").exists()
+    assert json.loads((target / "config.json").read_text())["reuse_from"] == root.name
+    assert (target / "fixed/benchmark_trace.json").read_bytes() == (
+        root / "fixed/benchmark_trace.json"
+    ).read_bytes()
+    assert all(path.read_bytes() == old for path, old in original.items())
+    # 校验失败不能自动回退到全量实验，也不产生模型请求。
+    calls.clear()
+    monkeypatch.setenv("RUN_ID", "wrong_model")
+    with pytest.raises(ValueError, match="model"):
+        experiment(
+            dict(auth, model="another"), settings, tmp_path, reuse_from=root.name
+        )
+    with pytest.raises(ValueError, match="reuse-from"):
+        experiment(auth, settings, tmp_path, reuse_from="../unsafe")
+    monkeypatch.setenv("RUN_ID", "missing_fixed")
+    (results / "fixed/metrics.jsonl").write_text("")
+    with pytest.raises(ValueError, match="fixed"):
+        experiment(auth, settings, tmp_path, reuse_from=root.name)
+    assert not calls

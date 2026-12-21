@@ -51,7 +51,7 @@ class Session:
         logs.solver_folder = "trajectories/solver"
         ask = MemoryModel(model, logs, settings["memory_input_tokens"]).ask
         self.agent = MemoryAgent(ask, logs, settings["memory_steps"])
-        self.reflector = Reflector(self.agent, self.prompt)
+        self.reflector = Reflector(self.agent, self.prompt, settings["evolution"])
         self.skills.save(logs)
         if self.pending:
             # 第二题已经解完，两个分支分别执行各自的整理策略。
@@ -122,9 +122,24 @@ class Session:
             )
             if proposal:
                 self.skills.commit(proposal, last, issue, not self.remaining)
+            stats = self.reflector.stats
+            active = self.skills.current()
+            # 以实际生效的版本区分保留与更新，失败回退单独统计。
+            episode["reflection"] = dict(
+                decision="fallback"
+                if proposal is None
+                else "update"
+                if active["version"] != version["version"]
+                else "keep",
+                validation_errors=len(stats["failures"]),
+                read_skill_chars=len(active["read"]),
+                write_skill_chars=len(active["write"]),
+            )
             self.logs.dump(
                 f"reflections/{issue}.json",
                 dict(
+                    **stats,
+                    outcome=episode["reflection"],
                     previous=last,
                     current=issue,
                     before=version["version"],

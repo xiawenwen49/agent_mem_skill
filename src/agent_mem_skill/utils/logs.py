@@ -22,6 +22,7 @@ class AgentLogs:
         self.root = root
         self.solver_folder = "trajectories"
         self.memory_step = 0
+        self.validation_retry = False
         self.model = model
         self._key = api_key
         for folder in ("trajectories", "llm_requests"):
@@ -136,6 +137,7 @@ class AgentLogs:
             "step": self.step if self.phase == "solver" else self.memory_step,
             "attempt": self.attempt,
             "phase": self.phase,
+            "validation_retry": self.phase == "reflect" and self.validation_retry,
             "truncated": self.truncated,
             "estimated_input_tokens": self.estimated_input_tokens,
             **record,
